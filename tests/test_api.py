@@ -161,7 +161,11 @@ def test_upload_analyze_flow(upload_dir):
     assert wbc["status"] == "NORMAL"
 
     vitd = by_id.get("BM038")
-    assert vitd is None  # no range printed -> dropped, never shown as "unknown"
+    # No range printed: kept without judgement (shown as "No range",
+    # counted in trends) instead of silently vanishing.
+    assert vitd is not None
+    assert vitd["status"] == "unknown"
+    assert vitd["value"] == pytest.approx(12.0)
 
     # AI is optional: with no GROQ_API_KEY/GEMINI_API_KEY and no Ollama, it must be null.
     assert analyzed["ai_explanation"] is None
@@ -175,7 +179,7 @@ def test_upload_analyze_flow(upload_dir):
     assert one.status_code == 200
     detail = one.json()
     assert detail["report_date"] == "2026-01-15"
-    assert len(detail["results"]) == 2  # Vitamin D dropped: no printed range
+    assert len(detail["results"]) == 3  # Vitamin D kept: stored unjudged
     assert all("biomarker_id" in r and "source" in r for r in detail["results"])
     # Phase 3/4: detail carries the computed summary and lab flags for the frontend.
     assert "Hemoglobin" in detail["summary"]
@@ -221,7 +225,9 @@ def test_compare_reports(upload_dir):
     assert by_name["Total Cholesterol"]["b_ref_high"] is None
     assert by_name["Total Cholesterol"]["change"] == "missing"
     assert by_name["Total Cholesterol"]["b_value"] is None
-    assert "Vitamin D" not in by_name  # dropped: no printed range on report B
+    # Printed but unjudged on report B: still compared, never dropped.
+    assert by_name["Vitamin D"]["b_value"] == pytest.approx(12.0)
+    assert by_name["Vitamin D"]["change"] == "new"
     # Direction is never dressed up as better/worse.
     assert all(r["change"] in {"up", "down", "same", "new", "missing"} for r in data["rows"])
     # Cross-account comparison is unreachable.
@@ -239,8 +245,8 @@ def test_upload_analyze_with_calculated(upload_dir):
         ],
         filename="lipids.pdf",
     )
-    # Calculated rows carry no report range, so they are dropped from results
-    # (product rule: nothing is ever shown as "unknown" / without a range).
+    # Calculated rows carry no report range and stay dropped (only rows
+    # the report actually printed are kept unjudged).
     by_id = {r["biomarker_id"]: r for r in analyzed["results"]}
     assert "BM031" not in by_id
 
@@ -269,6 +275,22 @@ def test_trends_endpoint_no_data():
     assert client.get("/api/reports/trends/BM999", headers=_headers()).status_code == 404
 
 
+def test_trends_includes_unjudged_printed_result(upload_dir):
+    # A printed result with no range/flag is stored unjudged and still
+    # appears in trends instead of "no data found".
+    _upload_and_analyze(
+        ["Report Date: 01/15/2026", "Vitamin D 12 ng/mL"],
+        filename="vitd.pdf",
+    )
+    res = client.get("/api/reports/trends/BM038", headers=_headers())
+    assert res.status_code == 200
+    trend = res.json()
+    assert any(
+        p["value"] == pytest.approx(12.0) and p["status"] == "unknown"
+        for p in trend["points"]
+    )
+
+
 def test_get_missing_report():
     assert client.get("/api/reports/999999", headers=_headers()).status_code == 404
     assert client.post("/api/reports/999999/analyze", headers=_headers()).status_code == 404
@@ -279,3 +301,89 @@ def test_reports_require_auth():
     assert client.get("/api/reports/1").status_code == 401
     assert client.post("/api/reports/1/analyze").status_code == 401
     assert client.get("/api/reports/trends/BM011").status_code == 401
+
+
+
+def test_explanation_persisted_and_returned_on_detail(upload_dir, monkeypatch):
+    from app.services import ai_service
+
+    monkeypatch.setattr(
+        ai_service.llm_client,
+        "complete",
+        lambda *a, **k: ("Friendly explanation text.", "fake-model"),
+    )
+    _, analyzed = _upload_and_analyze(
+        ["Report Date: 03/01/2026", "Glucose 95 mg/dL (70-100)"],
+        filename="explain1.pdf",
+    )
+    assert analyzed["ai_explanation"].startswith("Friendly explanation text.")
+    assert analyzed["ai_explanation"].endswith(
+        "Educational summary only — not a diagnosis."
+    )
+    detail = client.get(
+        f"/api/reports/{analyzed['report_id']}", headers=_headers()
+    ).json()
+    assert detail["ai_explanation"] == analyzed["ai_explanation"]
+
+
+def test_explain_endpoint_generates_after_rate_limit(upload_dir, monkeypatch):
+    from app.services import ai_service
+
+    # Analyze-time attempt is rate-limited (extraction just spent quota).
+    monkeypatch.setattr(
+        ai_service.llm_client, "complete", lambda *a, **k: (None, None)
+    )
+    monkeypatch.setattr(
+        ai_service.llm_client, "last_error", "groq:http_429"
+    )
+    _, analyzed = _upload_and_analyze(
+        ["Report Date: 03/02/2026", "Glucose 95 mg/dL (70-100)"],
+        filename="explain2.pdf",
+    )
+    assert analyzed["ai_explanation"] is None
+
+    # On-demand generation retries and persists.
+    calls = {"n": 0}
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None, None
+        return "Recovered explanation.", "fake-model"
+
+    monkeypatch.setattr(ai_service.llm_client, "complete", flaky)
+    monkeypatch.setattr(ai_service.time, "sleep", lambda s: None)
+    res = client.post(
+        f"/api/reports/{analyzed['report_id']}/explain", headers=_headers()
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ai_explanation"].startswith("Recovered explanation.")
+    assert body["reason"] is None
+    detail = client.get(
+        f"/api/reports/{analyzed['report_id']}", headers=_headers()
+    ).json()
+    assert detail["ai_explanation"] == body["ai_explanation"]
+
+
+def test_explain_endpoint_reports_rate_limit(upload_dir, monkeypatch):
+    from app.services import ai_service
+
+    monkeypatch.setattr(
+        ai_service.llm_client, "complete", lambda *a, **k: (None, None)
+    )
+    monkeypatch.setattr(
+        ai_service.llm_client, "last_error", "groq:http_429"
+    )
+    monkeypatch.setattr(ai_service.time, "sleep", lambda s: None)
+    _, analyzed = _upload_and_analyze(
+        ["Report Date: 03/03/2026", "Glucose 95 mg/dL (70-100)"],
+        filename="explain3.pdf",
+    )
+    res = client.post(
+        f"/api/reports/{analyzed['report_id']}/explain", headers=_headers()
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ai_explanation"] is None
+    assert body["reason"] == "rate_limited"

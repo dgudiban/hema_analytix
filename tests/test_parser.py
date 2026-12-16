@@ -475,3 +475,32 @@ def test_rule_parser_skips_estimated_glucose_for_cmp_glucose(spec):
     assert g["value"] == 92.0
     assert g["ref_low"] == 70.0 and g["ref_high"] == 99.0
     assert g["original_name"] == "Glucose"
+
+
+
+def test_comma_qualifier_and_letter_flag(spec):
+    # Fax layout: "Vit D, 25-Hydroxy 12 (L) 30-100 ng/mL" — comma qualifier
+    # between name and value, single-letter flag after the value.
+    parsed = parse_service.parse_text(
+        "Vit D, 25-Hydroxy 12 (L) 30-100 ng/mL", spec
+    )
+    (d,) = [p for p in parsed if p["biomarker_id"] == "BM038"]
+    assert d["value"] == 12.0
+    assert d["ref_low"] == 30.0 and d["ref_high"] == 100.0
+    assert d["flag"] == "Low"
+    assert d["unit"] == "ng/mL"
+
+
+def test_comma_before_value_not_eaten_as_qualifier(spec):
+    parsed = parse_service.parse_text("Hemoglobin, 11.2 g/dL (12.0-15.5)", spec)
+    (h,) = [p for p in parsed if p["biomarker_id"] == "BM001"]
+    assert h["value"] == 11.2
+
+
+def test_comma_list_never_misattributes_value(spec):
+    parsed = parse_service.parse_text(
+        "Sodium, Potassium 4.2 mEq/L (3.5-5.1)", spec
+    )
+    by_id = {p["biomarker_id"]: p for p in parsed}
+    assert "BM015" not in by_id  # Sodium must not take Potassium's value
+    assert by_id["BM016"]["value"] == 4.2

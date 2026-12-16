@@ -84,6 +84,9 @@ EXTRACTION_MAX_TOKENS = 1600
 # and push the request past the ~4-5 min ingress timeout — a fast, honest
 # partial (with fail_reasons in extraction_detail) beats a dead connection.
 _CHUNK_RETRY_DELAYS = (20, 40)
+# Extra waits when the failure is a rate limit: the per-minute token window
+# needs longer to reset when both model buckets are hot.
+_RATE_LIMIT_EXTRA_DELAYS = (70, 110)
 
 # Diagnostic of the most recent extract() call, surfaced in the analyze API
 # response as extraction_detail so a partial run on the deployed Space can be
@@ -154,15 +157,57 @@ def _extract_json(raw: str) -> dict | None:
         return None
 
 
+# Glyphs fax-scan OCR swaps inside printed numbers ("328" -> "32B",
+# "138" -> "l38", "10.9" -> "1O.9"). Applied only to tokens that already
+# look numeric, so ordinary words can never manufacture a value.
+_DIGIT_CONFUSABLES = str.maketrans(
+    {"O": "0", "o": "0", "l": "1", "I": "1", "|": "1", "S": "5",
+     "B": "8", "Z": "2", "G": "6", "q": "9"}
+)
+
+
+def _normalized_numeric_tokens(text: str) -> str:
+    """Compact string of the text's numeric-looking tokens, OCR-normalized.
+
+    A token qualifies when it contains at least one real digit and, after
+    confusable mapping, consists only of digits and decimal points.
+    Thousands separators are stripped ("10,570" -> "10570") and a decimal
+    comma becomes a point ("10,9" -> "10.9").
+    """
+    out: list[str] = []
+    for tok in re.findall(r"[A-Za-z0-9.,|]+", text):
+        if not any(c.isdigit() for c in tok):
+            continue
+        norm = tok.translate(_DIGIT_CONFUSABLES)
+        if re.fullmatch(r"\d{1,3}(,\d{3})+(\.\d+)?", norm):
+            norm = norm.replace(",", "")
+        elif re.fullmatch(r"\d+,\d{1,2}", norm):
+            norm = norm.replace(",", ".")
+        if re.fullmatch(r"\d+(\.\d+)?", norm):
+            out.append(norm)
+    return "".join(out)
+
+
 def _value_in_text(value: float, text: str) -> bool:
-    """Anti-hallucination guard: the transcribed number must be printed."""
+    """Anti-hallucination guard: the transcribed number must be printed.
+
+    Accepts the value verbatim, its digits alone (for "< 148" style prints),
+    thousands-separated prints, and prints whose digits OCR garbled into
+    confusable glyphs — the number must still be on the page, modulo glyph
+    confusion, so an invented value still fails.
+    """
     compact = re.sub(r"\s+", "", text)
-    for cand in (repr(value), f"{value:g}"):
+    candidates = {repr(value), f"{value:g}"}
+    digits = re.sub(r"[^\d.]", "", f"{value:g}")
+    if digits:
+        candidates.add(digits)
+    for cand in candidates:
         if cand in text or cand in compact:
             return True
-    # Values like "< 148" print as "< 148"; also accept the digits alone.
-    digits = re.sub(r"[^\d.]", "", f"{value:g}")
-    return bool(digits) and digits in compact
+    if digits and digits in compact.replace(",", ""):
+        return True
+    normalized = _normalized_numeric_tokens(text)
+    return any(cand in normalized for cand in candidates if cand)
 
 
 def _to_float(raw) -> float | None:
@@ -198,7 +243,7 @@ def _validate_row(row: dict, chunk: str, spec: list[dict]) -> dict | None:
     unit = _UNIT_ALIASES.get(unit.lower(), unit)
     ref_low = _to_float(row.get("ref_low"))
     ref_high = _to_float(row.get("ref_high"))
-    flag_raw = str(row.get("flag") or "").strip()
+    flag_raw = str(row.get("flag") or "").strip().strip("()").strip()
     flag = None
     if flag_raw:
         low = flag_raw.lower()
@@ -224,6 +269,11 @@ def _validate_row(row: dict, chunk: str, spec: list[dict]) -> dict | None:
     }
 
 
+def _is_rate_limit(reason: str | None) -> bool:
+    """True for free-tier rate-limit failures (transient, worth waiting out)."""
+    return bool(reason) and "429" in reason
+
+
 def _complete_with_retry(
     prompt: str, retry: bool, model_order: list[str] | None = None
 ) -> tuple[str | None, str | None]:
@@ -231,21 +281,26 @@ def _complete_with_retry(
 
     The client surfaces every backend failure as (None, None), so retries are
     bounded and back off long enough for the per-minute token window to reset.
-    With retry=False a single attempt is made (used once an earlier chunk has
-    already proven the backend unreachable — the remaining chunks then fail
-    fast instead of each burning minutes of backoff).
+    Rate-limit failures get two extra, longer waits: both model buckets can
+    be hot at once after back-to-back uploads, and 20s/40s may not outlast
+    the window. With retry=False a single attempt is made (used once an
+    earlier chunk has already proven the backend unreachable — the remaining
+    chunks then fail fast instead of each burning minutes of backoff).
 
     The first attempt is paced per primary model (see _wait_for_model_pacing);
     retries already sleep 20s/40s, so they are not gated again.
     """
     order = model_order or _MODEL_PREFERENCE
     _wait_for_model_pacing(order[0])
-    delays = (0,) + _CHUNK_RETRY_DELAYS if retry else (0,)
-    for attempt, wait in enumerate(delays):
+    delays = [0, *_CHUNK_RETRY_DELAYS] if retry else [0]
+    attempt = 0
+    while attempt < len(delays):
+        wait = delays[attempt]
+        attempt += 1
         if wait:
             logger.warning(
                 "AI extraction: chunk attempt %d failed; retrying in %ds",
-                attempt,
+                attempt - 1,
                 wait,
             )
             time.sleep(wait)
@@ -257,6 +312,13 @@ def _complete_with_retry(
         )
         if text:
             return text, model
+        if (
+            retry
+            and attempt == len(delays)
+            and len(delays) == 1 + len(_CHUNK_RETRY_DELAYS)
+            and _is_rate_limit(getattr(llm_client, "last_error", None))
+        ):
+            delays.extend(_RATE_LIMIT_EXTRA_DELAYS)
     return None, None
 
 
@@ -332,8 +394,10 @@ def extract(text: str, spec: list[dict]) -> tuple[list[dict], str]:
             # parallel while each bucket keeps its own 30s cadence (enforced
             # by _wait_for_model_pacing). A chunk that fails after retries
             # sets backend_dead so later chunks fail fast to the rule parser
-            # instead of each burning minutes of backoff — except bad_json,
-            # which is a per-chunk content problem, not backend health.
+            # instead of each burning minutes of backoff — except bad_json
+            # (a per-chunk content problem) and rate limits (transient: the
+            # window resets, so later chunks keep their full retries instead
+            # of one hot minute poisoning the whole report).
             backend_dead = threading.Event()
 
             def work(i: int, chunk: str) -> tuple[list[dict], bool, str | None]:
@@ -351,7 +415,7 @@ def extract(text: str, spec: list[dict]) -> tuple[list[dict], str]:
                     logger.exception("AI extraction: chunk %d raised", i)
                     rows, failed, reason = [], True, "exception"
                 if failed:
-                    if reason != "bad_json":
+                    if reason != "bad_json" and not _is_rate_limit(reason):
                         backend_dead.set()
                     return (
                         parse_service.parse_text(chunk, spec),
@@ -381,11 +445,31 @@ def extract(text: str, spec: list[dict]) -> tuple[list[dict], str]:
                         merged[row["biomarker_id"]] = row
                         if not failed:
                             ai_rows += 1
+            # Deterministic supplement: the LLM occasionally skips a row it
+            # is unsure about (the prompt tells it to), and a skipped row
+            # used to vanish. Run the rule parser over the whole text and
+            # add judgeable rows (printed range or lab flag) for biomarkers
+            # the AI path missed. AI rows always win; this only fills gaps,
+            # at zero API cost.
+            supplemented = 0
+            if merged:
+                for row in parse_service.parse_text(text, spec):
+                    if row["biomarker_id"] in merged:
+                        continue
+                    if (
+                        row.get("ref_low") is None
+                        and row.get("ref_high") is None
+                        and not row.get("flag")
+                    ):
+                        continue
+                    merged[row["biomarker_id"]] = row
+                    supplemented += 1
             last_run = {
                 "chunks": len(chunks),
                 "ai_chunks": ai_chunks,
                 "failed_chunks": failed_chunks,
                 "fail_reasons": fail_reasons,
+                "supplemented_rows": supplemented,
             }
             if merged:
                 if failed_chunks:
@@ -412,6 +496,7 @@ def extract(text: str, spec: list[dict]) -> tuple[list[dict], str]:
                 "ai_chunks": 0,
                 "failed_chunks": 0,
                 "fail_reasons": [],
+                "supplemented_rows": 0,
                 "note": "exception",
             }
     else:
@@ -420,6 +505,7 @@ def extract(text: str, spec: list[dict]) -> tuple[list[dict], str]:
             "ai_chunks": 0,
             "failed_chunks": 0,
             "fail_reasons": [],
+            "supplemented_rows": 0,
             "note": "ai_disabled_or_empty",
         }
     return parse_service.parse_text(text, spec), "rules"

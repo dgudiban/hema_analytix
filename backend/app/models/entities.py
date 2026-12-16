@@ -71,8 +71,11 @@ class Report(Base):
     raw_text = Column(Text, nullable=True)
     # "ai" when the report's values were transcribed by the LLM, else "rules".
     extraction_source = Column(String(8), nullable=True, default="rules")
-    # "pdf" | "scanned_pdf" | "image" — how the report's text was obtained.
+    # "pdf" | "scanned_pdf" | "mixed_pdf" | "image" — how the text was obtained.
     source_type = Column(String(16), nullable=True, default="pdf")
+    # AI explanation generated for the stored results; persisted so opening
+    # a saved report never loses it. Cleared/regenerated on re-analysis.
+    ai_explanation = Column(Text, nullable=True)
 
     results = relationship(
         "Result", back_populates="report", cascade="all, delete-orphan"

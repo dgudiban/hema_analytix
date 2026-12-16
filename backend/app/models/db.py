@@ -61,6 +61,9 @@ def ensure_columns() -> None:
         if "member_id" not in existing_reports:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE reports ADD COLUMN member_id INTEGER"))
+        if "ai_explanation" not in existing_reports:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE reports ADD COLUMN ai_explanation TEXT"))
 
 
 def get_db():

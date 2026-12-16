@@ -158,3 +158,55 @@ def test_ocr_image_file_reads_text(tmp_path):
 @needs_tesseract
 def test_tesseract_binary_present():
     assert shutil.which("tesseract") is not None
+
+
+def _mixed_pdf(path, header_text):
+    """PDF page with a text layer plus an embedded image (scanned table)."""
+    import io
+
+    from PIL import Image
+
+    doc = fitz.Document()
+    page = doc.new_page()
+    page.insert_text((40, 60), header_text)
+    buf = io.BytesIO()
+    Image.new("RGB", (400, 200), "white").save(buf, format="PNG")
+    page.insert_image(fitz.Rect(40, 100, 440, 300), stream=buf.getvalue())
+    doc.save(path)
+    doc.close()
+
+
+def test_ingest_mixed_pdf_ocrs_image_table(monkeypatch, tmp_path):
+    # Text layer holds only headers (one test mentioned); the results table
+    # is image-only. Ingest must OCR the page and merge, not trust the
+    # text layer and silently drop every result.
+    pdf_path = tmp_path / "mixed.pdf"
+    _mixed_pdf(pdf_path, "Laboratory Report - Glucose panel enclosed")
+    monkeypatch.setattr(
+        pdf_service,
+        "extract_text_ocr",
+        lambda page: "Hemoglobin 11.2 g/dL (12.0-15.5)\nSodium 138 mEQ/L (136-145)",
+    )
+    out = pdf_service.ingest(pdf_path)
+    assert out["ocr_used"] is True
+    assert out["source_type"] == "mixed_pdf"
+    assert "Glucose panel" in out["text"]
+    assert "Hemoglobin" in out["text"]
+    assert "Sodium" in out["text"]
+
+
+def test_ingest_digital_pdf_with_results_skips_ocr(monkeypatch, tmp_path):
+    # Text layer already contains the results: no OCR even with images.
+    pdf_path = tmp_path / "digital.pdf"
+    _mixed_pdf(
+        pdf_path,
+        "Hemoglobin 11.2 Sodium 138 Potassium 4.0 Glucose 92",
+    )
+
+    def _boom(page):
+        raise AssertionError("OCR must not run when text layer has results")
+
+    monkeypatch.setattr(pdf_service, "extract_text_ocr", _boom)
+    out = pdf_service.ingest(pdf_path)
+    assert out["ocr_used"] is False
+    assert out["source_type"] == "pdf"

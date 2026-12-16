@@ -39,7 +39,13 @@ _UNIT_TOKEN = (
 )
 
 # Optional separator between a biomarker name and its value: ":  ", " - ", " = ", "  "
-_SEP = r"\s*[:=\-–]?\s*"
+_SEP = r"\s*[:=\-–, ]?\s*"
+
+# Optional comma qualifier between name and value, e.g.
+# "Vit D, 25-Hydroxy 12 (L) 30-100 ng/mL". Up to three tokens; parse_text
+# rejects the match when the qualifier itself names another test, so a
+# comma list ("Sodium, Potassium 4.2") can never misattribute a value.
+_QUALIFIER = r"(?:\s*,\s*(?P<qual>(?:(?=[\w\-()]*[A-Za-z])[\w\-()]+[ ]?){1,3}?))?"
 
 # Reference-range shapes found after the value/unit on the same line.
 # Bare "lo - hi" covers reports that print the range with no parens and no
@@ -86,9 +92,10 @@ def _is_guarded_subtype(biomarker_id: str, text: str, start: int) -> bool:
 def _alias_pattern(alias: str) -> re.Pattern:
     # Hyphen-aware boundaries: "hs-CRP" must not match alias "CRP",
     # "RDW-SD" must not match alias "RDW". An optional "(ABBR)" may sit
-    # between the name and the value: "Hemoglobin (Hb) 12.5".
+    # between the name and the value: "Hemoglobin (Hb) 12.5", as may a
+    # comma qualifier: "Vit D, 25-Hydroxy 12 (L) 30-100 ng/mL".
     return re.compile(
-        rf"(?<![\w-])(?P<alias>{re.escape(alias)})(?![\w-]){_PAREN_ABBR}{_SEP}{_NUMBER}"
+        rf"(?<![\w-])(?P<alias>{re.escape(alias)})(?![\w-]){_QUALIFIER}{_PAREN_ABBR}{_SEP}{_NUMBER}"
         rf"\s?(?P<unit>{_UNIT_TOKEN})?(?!\w)",
         re.IGNORECASE,
     )
@@ -165,11 +172,16 @@ def _parse_flag(suffix: str) -> str | None:
     """The lab's own printed flag (Low/High/Borderline/...) after the value.
 
     This is transcription of report text, never a computed judgment.
+    Single-letter fax flags "(L)"/"(H)" normalize to Low/High.
     """
-    match = _FLAG_RE.search(suffix[:80])
-    if not match:
-        return None
-    return match.group(1)[0].upper() + match.group(1)[1:].lower()
+    window = suffix[:80]
+    match = _FLAG_RE.search(window)
+    if match:
+        return match.group(1)[0].upper() + match.group(1)[1:].lower()
+    letter = re.search(r"\(\s*([LH])\s*\)", window)
+    if letter:
+        return "Low" if letter.group(1) == "L" else "High"
+    return None
 
 
 def extract_interpretation(text: str) -> str | None:
@@ -271,6 +283,11 @@ def parse_text(text: str, spec: list[dict]) -> list[dict]:
                 continue  # overlaps an earlier (longer-alias) match
             if _is_guarded_subtype(bid, text, start):
                 continue  # distinct subtype (e.g. ionized calcium) — don't merge
+            qual = match.group("qual") or ""
+            if qual and any(
+                len(a) > 3 and a in qual.lower() for a in lowered_aliases
+            ):
+                continue  # qualifier names another test: comma list, not a row
             value = _to_float(match.group("value"))
             if value is None:
                 continue
@@ -346,6 +363,28 @@ def match_biomarker(name: str, spec: list[dict]) -> dict | None:
         # different analyte from blood glucose — never merge it into Glucose.
         "estimated", "ave", "average", "eag",
     }
+    # Glyph pairs fax-scan OCR routinely swaps. Used both to rescue garbled
+    # names (Pass 3) and to keep garbled qualifiers vetoing merges: OCR
+    # turning "Ionized" into "lonized" must not launder the qualifier away
+    # and merge the row into Calcium.
+    _CONFUSABLES = [
+        ("8", "b"), ("0", "o"), ("1", "l"), ("1", "i"), ("5", "s"),
+        ("2", "z"), ("6", "g"), ("b", "8"), ("o", "0"), ("l", "1"),
+        ("s", "5"), ("z", "2"), ("g", "6"), ("rn", "m"), ("m", "rn"),
+        ("cl", "d"), ("vv", "w"), ("i", "l"), ("l", "i"),
+    ]
+    _QUALIFIER_LIKE = set(_SUBTYPE_QUALIFIERS)
+    for _q in _SUBTYPE_QUALIFIERS:
+        for _src, _dst in _CONFUSABLES:
+            if _src in _q:
+                _QUALIFIER_LIKE.add(_q.replace(_src, _dst))
+                _start = 0
+                while True:
+                    _idx = _q.find(_src, _start)
+                    if _idx < 0:
+                        break
+                    _QUALIFIER_LIKE.add(_q[:_idx] + _dst + _q[_idx + len(_src):])
+                    _start = _idx + len(_src)
 
     def _norm(s: str) -> str:
         s = re.sub(r"\s+", " ", (s or "")).strip().lower()
@@ -364,22 +403,68 @@ def match_biomarker(name: str, spec: list[dict]) -> dict | None:
             jobs.append((len(norm_alias), bm, norm_alias))
     jobs.sort(key=lambda job: -job[0])  # longest alias first
 
-    # Pass 1: exact normalized match (parentheticals like "(Hb)" ignored).
-    for _, bm, alias in jobs:
-        if alias and alias == target:
-            return bm
+    def _match_once(target: str) -> dict | None:
+        # Pass 1: exact normalized match (parentheticals like "(Hb)" ignored).
+        for _, bm, alias in jobs:
+            if alias and alias == target:
+                return bm
 
-    # Pass 2: token-subset — every token of the alias appears in the name.
-    target_tokens = set(_tokens(target))
-    for _, bm, alias in jobs:
-        alias_tokens = _tokens(alias)
-        if not alias_tokens or not set(alias_tokens) <= target_tokens:
+        # Pass 2: token-subset — every token of the alias appears in the name.
+        target_tokens = set(_tokens(target))
+        for _, bm, alias in jobs:
+            alias_tokens = _tokens(alias)
+            if not alias_tokens or not set(alias_tokens) <= target_tokens:
+                continue
+            extra = target_tokens - set(alias_tokens)
+            # A subtype qualifier in the extra tokens vetoes the merge, unless
+            # the canonical name itself carries that qualifier (e.g. "Free T4").
+            # OCR-garbled qualifiers ("lonized") veto too.
+            canonical_tokens = set(_tokens(_norm(bm["standard_name"])))
+            if extra & _QUALIFIER_LIKE - canonical_tokens:
+                continue
+            return bm
+        return None
+
+    matched = _match_once(target)
+    if matched is not None:
+        return matched
+
+    # Pass 3: OCR-confusable variants. Fax-scan OCR routinely swaps glyphs
+    # ("Vitamin B-12" -> "Vitamin 8-12", "Sodium" -> "Sodiurn", "HbA1c" ->
+    # "HbAlc"); the LLM then transcribes the garbled name and Passes 1-2
+    # drop a real row. Retry matching on confusable-substituted variants of
+    # the name, and accept only when every variant that matches agrees on a
+    # single biomarker — ambiguity still drops the row, never guesses.
+    variants: set[str] = set()
+    for src, dst in _CONFUSABLES:
+        if src in target:
+            variants.add(target.replace(src, dst))
+            # Single-occurrence variants for names with several confusables
+            # where only one glyph was actually misread.
+            start = 0
+            while True:
+                idx = target.find(src, start)
+                if idx < 0 or len(variants) > 64:
+                    break
+                variants.add(target[:idx] + dst + target[idx + len(src):])
+                start = idx + len(src)
+    found: dict[str, dict] = {}
+    # A variant must never launder a subtype qualifier away: "ionized
+    # calcium" with z->2 becomes "ioni2ed calcium", whose extra token no
+    # longer reads as the qualifier and would merge into Calcium. So reject
+    # any variant match when the ORIGINAL name carries a qualifier (or a
+    # one-step confusable of one) that the matched canonical name lacks.
+    original_tokens = set(_tokens(target))
+    for variant in variants:
+        if variant == target:
             continue
-        extra = target_tokens - set(alias_tokens)
-        # A subtype qualifier in the extra tokens vetoes the merge, unless the
-        # canonical name itself carries that qualifier (e.g. "Free T4").
-        canonical_tokens = set(_tokens(_norm(bm["standard_name"])))
-        if extra & _SUBTYPE_QUALIFIERS - canonical_tokens:
+        m = _match_once(variant)
+        if m is None:
             continue
-        return bm
+        canonical_tokens = set(_tokens(_norm(m["standard_name"])))
+        if original_tokens & _QUALIFIER_LIKE - canonical_tokens:
+            continue
+        found[m["biomarker_id"]] = m
+    if len(found) == 1:
+        return next(iter(found.values()))
     return None

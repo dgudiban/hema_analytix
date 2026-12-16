@@ -4,6 +4,7 @@ Pipeline::
 
     PDF with text layer  ->  PyMuPDF text extraction
     Scanned PDF page     ->  Tesseract OCR (page rendered at 200 DPI)
+    Mixed PDF page       ->  text layer + OCR merged (table is image-only)
     Image file (JPG/PNG) ->  Tesseract OCR directly
 
 OCR is best-effort: when the Tesseract binary or ``pytesseract`` is missing,
@@ -85,16 +86,42 @@ def save_upload(filename: str, file_obj) -> Path:
     return dest
 
 
+def _biomarker_name_hits(text: str) -> int:
+    """How many distinct spec test names/aliases appear in *text*.
+
+    Used to detect mixed PDFs whose text layer holds only headers while the
+    results table is a scanned image: such pages mention almost no tests.
+    """
+    from app.utils.spec import get_biomarkers
+
+    low = text.lower()
+    hits = 0
+    for bm in get_biomarkers():
+        for name in [bm["standard_name"], *bm["common_aliases"]]:
+            if name and len(name) > 3 and name.lower() in low:
+                hits += 1
+                break
+    return hits
+
+
 def ingest(path: Path) -> dict:
     """Full ingestion of one uploaded file.
 
     Returns a dict with ``text``, ``pages``, ``notes`` (user-facing caveats),
-    ``ocr_used`` (bool), and ``source_type`` ("pdf" | "scanned_pdf" | "image").
+    ``ocr_used`` (bool), and ``source_type``
+    ("pdf" | "scanned_pdf" | "mixed_pdf" | "image").
+
+    Per page: a text layer that actually contains results is used as-is.
+    Pages with no text layer are OCR'd. Mixed pages — some text (headers)
+    but the results table present only as an image — are OCR'd too and the
+    OCR text is merged with the text layer, so the table is never silently
+    skipped just because the page had *some* text.
     """
     path = Path(path)
     notes: list[str] = []
     pages_text: list[str] = []
     ocr_used = False
+    mixed = False
 
     if path.suffix.lower() in IMAGE_SUFFIXES:
         text = _ocr_image_file(path)
@@ -119,12 +146,21 @@ def ingest(path: Path) -> dict:
         page_count = len(doc)
         for i, page in enumerate(doc, start=1):
             text = page.get_text() or ""
-            if not text.strip():
+            # OCR when there is no text layer, or when the page carries
+            # images but its text layer mentions almost no tests — the
+            # results table is then image-only (mixed PDF) and trusting the
+            # text layer would silently drop every result on the page.
+            result_poor = _biomarker_name_hits(text) < 3
+            if not text.strip() or (result_poor and page.get_images()):
                 ocr_text = extract_text_ocr(page) or ""
                 if ocr_text.strip():
-                    text = ocr_text
                     ocr_used = True
-                else:
+                    if text.strip():
+                        mixed = True
+                        text = text.rstrip() + "\n" + ocr_text
+                    else:
+                        text = ocr_text
+                elif not text.strip():
                     notes.append(
                         f"Page {i}: no extractable text"
                         + ("" if tesseract_available() else " and OCR unavailable")
@@ -136,7 +172,9 @@ def ingest(path: Path) -> dict:
         "pages": page_count,
         "notes": notes,
         "ocr_used": ocr_used,
-        "source_type": "scanned_pdf" if ocr_used else "pdf",
+        "source_type": (
+            "mixed_pdf" if mixed else "scanned_pdf" if ocr_used else "pdf"
+        ),
     }
 
 

@@ -27,7 +27,7 @@ class UploadResponse(BaseModel):
     text_preview: str
     pages: int
     note: str | None = None
-    source_type: str = "pdf"  # "pdf" | "scanned_pdf" | "image"
+    source_type: str = "pdf"  # "pdf" | "scanned_pdf" | "mixed_pdf" | "image"
 
 
 class ResultOut(BaseModel):
@@ -71,6 +71,13 @@ class ReportDetail(BaseModel):
     summary: str = ""
     extraction_source: str = "rules"
     member_id: int | None = None
+    ai_explanation: str | None = None
+
+
+class ExplainResponse(BaseModel):
+    ai_explanation: str | None = None
+    # Why generation failed, when it did: "rate_limited" | "unavailable".
+    reason: str | None = None
 
 
 class FamilyMemberCreate(BaseModel):

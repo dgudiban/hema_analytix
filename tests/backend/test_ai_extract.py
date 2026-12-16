@@ -379,6 +379,7 @@ def test_last_run_reports_chunk_outcome():
         "ai_chunks": 1,
         "failed_chunks": 0,
         "fail_reasons": [],
+        "supplemented_rows": 0,
     }
 
 
@@ -516,3 +517,109 @@ def test_chunks_run_on_two_workers():
         out, source = ai_extract_service.extract(_long_text(4), SPEC)
     assert source == "ai"
     assert len(threads) >= 2
+
+
+def test_match_biomarker_ocr_confusables():
+    # Fax-scan OCR swaps glyphs; the garbled name must still resolve when
+    # every confusable variant that matches agrees on one biomarker.
+    from app.utils.spec import get_biomarkers
+
+    real = get_biomarkers()
+    assert parse_service.match_biomarker("Vitamin 8-12", real)[
+        "standard_name"
+    ] == "Vitamin B12"
+    assert parse_service.match_biomarker("Sodiurn", real)[
+        "standard_name"
+    ] == "Sodium"
+    assert parse_service.match_biomarker("Potassiurn", real)[
+        "standard_name"
+    ] == "Potassium"
+    assert parse_service.match_biomarker("Hernoglobin", real)[
+        "standard_name"
+    ] == "Hemoglobin"
+    assert parse_service.match_biomarker("G1ucose", real)[
+        "standard_name"
+    ] == "Glucose"
+    assert parse_service.match_biomarker("HbAlc", real)[
+        "standard_name"
+    ] == "HbA1c"
+    # A garbled subtype qualifier must never launder the veto away.
+    assert parse_service.match_biomarker("Ionized Calcium", real) is None
+    assert parse_service.match_biomarker("lonized Calcium", real) is None
+    assert parse_service.match_biomarker("Estimated Ave Glucose", real) is None
+
+
+def test_value_in_text_ocr_digit_confusions():
+    v = ai_extract_service._value_in_text
+    # OCR glyph swaps inside a printed number still verify.
+    assert v(328, "Vitamin B-12 32B 180 - 914 pg/mL")
+    assert v(138, "Sodium l38 136 - 145")
+    assert v(10.9, "Hemoglobin 1O.9 11.8 - 15.7")
+    # Decimal comma and thousands separators verify.
+    assert v(10.9, "Hemoglobin 10,9 11,8 - 15,7")
+    assert v(10570, "WBC 10,570 4000 - 11000")
+    # Invented or absent values still fail — the guard still guards.
+    assert not v(999, "Sodium 138 136 - 145")
+    assert not v(328, "Vitamin B-12 180 - 914 pg/mL")
+    assert not v(5, "Sodium Potassium Chloride")
+
+
+def test_rate_limit_gets_longer_retries(monkeypatch):
+    # 429s outlast the short backoff: two extra long waits before giving up.
+    rows = [
+        {"test": "Hemoglobin", "value": 14.5, "unit": "g/dL",
+         "ref_low": 13.0, "ref_high": 16.5, "flag": None},
+    ]
+    monkeypatch.setattr(
+        ai_extract_service.llm_client, "last_error", "groq:http_429"
+    )
+    with patch.object(
+        ai_extract_service.llm_client,
+        "complete",
+        side_effect=[(None, None), (None, None), (None, None), _ai_json(rows)],
+    ) as complete, patch.object(
+        ai_extract_service.time, "sleep"
+    ) as sleep:
+        out, source = ai_extract_service.extract(CHUNK, SPEC)
+    assert source == "ai"
+    assert complete.call_count == 4
+    assert [c.args[0] for c in sleep.call_args_list] == [20, 40, 70]
+
+
+def test_rate_limit_does_not_poison_later_chunks(monkeypatch):
+    # A rate-limited chunk must not flip later chunks to fail-fast: the
+    # window resets, so every chunk keeps its full retry schedule.
+    text = "filler line\n" * 500  # exactly two chunks
+    assert len(ai_extract_service._chunk_text(text)) == 2
+    monkeypatch.setattr(
+        ai_extract_service.llm_client, "last_error", "groq:http_429"
+    )
+    with patch.object(
+        ai_extract_service.llm_client, "complete", return_value=(None, None)
+    ) as complete, patch.object(
+        ai_extract_service.time, "sleep"
+    ), patch.object(
+        parse_service, "parse_text", return_value=[]
+    ):
+        out, source = ai_extract_service.extract(text, SPEC)
+    # Per chunk: 1 attempt + 2 short retries + 2 long rate-limit retries.
+    assert complete.call_count == 10
+    assert source == "rules" and out == []
+
+
+def test_rule_supplement_fills_ai_missed_row():
+    # The LLM skipped Calcium; the deterministic supplement adds it back.
+    text = CHUNK + "Calcium 9.5 mg/dL (8.5-10.5)\n"
+    rows = [
+        {"test": "Hemoglobin", "value": 14.5, "unit": "g/dL",
+         "ref_low": 13.0, "ref_high": 16.5, "flag": None},
+    ]
+    with patch.object(
+        ai_extract_service.llm_client, "complete", return_value=_ai_json(rows)
+    ):
+        out, source = ai_extract_service.extract(text, SPEC)
+    assert source == "ai"
+    by_id = {r["biomarker_id"]: r for r in out}
+    assert by_id["BM001"]["value"] == 14.5  # AI row wins
+    assert by_id["BM010"]["value"] == 9.5  # supplemented by rule parser
+    assert ai_extract_service.last_run["supplemented_rows"] == 1

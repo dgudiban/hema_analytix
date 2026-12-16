@@ -1,9 +1,11 @@
 """Optional AI explanations, built on the shared LLM client.
 
 Every AI path is best-effort and fails gracefully: when no LLM backend is
-available, explain_report returns None and the API falls back to the
-rule-based summary. Nothing here is required for the app to work.
+available, explain_report returns (None, reason) and the API falls back to
+the rule-based summary. Nothing here is required for the app to work.
 """
+import time
+
 from app.services import llm_client
 
 
@@ -74,9 +76,36 @@ def ensure_closing_line(text: str | None) -> str | None:
     return text
 
 
-def explain_report(results: list[dict], summary: str) -> str | None:
-    """Return an AI explanation, or None when no AI backend is available."""
+def explain_report(
+    results: list[dict], summary: str, retry: bool = False
+) -> tuple[str | None, str | None]:
+    """Return (explanation, failure_reason).
+
+    failure_reason is "rate_limited" when the free-tier quota rejected the
+    call, "unavailable" for any other backend failure, None on success.
+    With retry=True (the user explicitly asked for an explanation and is
+    waiting), transient failures back off and retry — the explanation call
+    otherwise runs right after extraction has spent the quota and fails
+    on the first attempt.
+    """
     if not results:
-        return None
-    text, _ = llm_client.complete(_build_prompt(results, summary), SYSTEM)
-    return text
+        return None, "unavailable"
+    prompt = _build_prompt(results, summary)
+
+    def _reason() -> str:
+        last_error = getattr(llm_client, "last_error", None) or ""
+        return "rate_limited" if "429" in last_error else "unavailable"
+
+    text, _ = llm_client.complete(prompt, SYSTEM)
+    if text:
+        return text, None
+    reason = _reason()
+    if not retry:
+        return None, reason
+    for wait in (20, 45) if reason == "rate_limited" else (15,):
+        time.sleep(wait)
+        text, _ = llm_client.complete(prompt, SYSTEM)
+        if text:
+            return text, None
+        reason = _reason()
+    return None, reason

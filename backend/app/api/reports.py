@@ -16,6 +16,7 @@ from app.models.entities import Report, Result, User
 from app.schemas.dto import (
     AnalyzeResponse,
     CompareResponse,
+    ExplainResponse,
     ReportDetail,
     ReportSummary,
     TrendResponse,
@@ -106,10 +107,15 @@ def analyze_report(
     normalized = normalize_service.normalize(parsed)
     with_calculated = normalize_service.add_calculated(normalized)
     analyzed = analysis_service.analyze(with_calculated)
-    # Product rule: there is no "no reference range" bucket. Tests whose
-    # reference range the report did not print (status "unknown") are dropped
-    # from the results instead of being listed without a range.
-    analyzed = [a for a in analyzed if a.get("status") != "unknown"]
+    # Rows the report printed but gave no range/flag for (status "unknown")
+    # are kept: shown without judgement and counted in trends, instead of
+    # silently vanishing. Calculated rows without a range stay dropped — a
+    # derived number with nothing to judge it against adds noise.
+    analyzed = [
+        a
+        for a in analyzed
+        if a.get("status") != "unknown" or a.get("source") == "reported"
+    ]
 
     # Re-analysis replaces previous results (idempotent).
     db.query(Result).filter(Result.report_id == report.id).delete()
@@ -135,9 +141,12 @@ def analyze_report(
     summary = analysis_service.summarize(
         analyzed, interpretation=parse_service.extract_interpretation(report.raw_text or "")
     )
-    ai_explanation = ai_service.ensure_closing_line(
-        ai_service.explain_report(analyzed, summary)
-    )
+    explanation, _reason = ai_service.explain_report(analyzed, summary)
+    ai_explanation = ai_service.ensure_closing_line(explanation)
+    # Persist with the results it describes (None clears any stale text
+    # from a previous analysis of different results).
+    report.ai_explanation = ai_explanation
+    db.commit()
 
     return {
         "report_id": report.id,
@@ -294,4 +303,33 @@ def get_report(
         "summary": analysis_service.summarize(results_out),
         "extraction_source": report.extraction_source or "rules",
         "member_id": report.member_id,
+        "ai_explanation": report.ai_explanation,
     }
+
+
+@router.post("/{report_id}/explain", response_model=ExplainResponse)
+def explain_saved_report(
+    report_id: int,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Generate (or return the stored) AI explanation for a saved report.
+
+    The analyze-time attempt runs right after extraction has spent the
+    free-tier quota and often fails rate-limited; this on-demand path
+    retries with backoff and persists the result, so a saved report's
+    explanation is generated once and kept.
+    """
+    report = _owned_report(db, report_id, user)
+    if report.ai_explanation:
+        return {"ai_explanation": report.ai_explanation, "reason": None}
+    results_out = [_result_out(r) for r in report.results]
+    summary = analysis_service.summarize(results_out)
+    explanation, reason = ai_service.explain_report(
+        results_out, summary, retry=True
+    )
+    ai_explanation = ai_service.ensure_closing_line(explanation)
+    if ai_explanation:
+        report.ai_explanation = ai_explanation
+        db.commit()
+    return {"ai_explanation": ai_explanation, "reason": reason}

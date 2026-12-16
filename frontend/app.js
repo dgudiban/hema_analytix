@@ -166,11 +166,11 @@ const GROUPS = [
   { key: "below", icon: "🔵", title: "Below range", match: (s) => s === "LOW" },
   { key: "above", icon: "🟠", title: "Above range", match: (s) => s === "HIGH" },
   { key: "within", icon: "🟢", title: "Within range", match: (s) => s === "NORMAL" },
-  { key: "unknown", icon: "⚪", title: "No reference range on report", match: (s) => s !== "LOW" && s !== "HIGH" && s !== "NORMAL" },
+  { key: "unknown", icon: "⚪", title: "Other results", match: (s) => s !== "LOW" && s !== "HIGH" && s !== "NORMAL" },
 ];
 
 const BAR_COLORS = { low: "#f5b301", normal: "#22c55e", high: "#d01a35" };
-const STATUS_LABEL = { LOW: "Below", NORMAL: "Normal", HIGH: "Above" };
+const STATUS_LABEL = { LOW: "Below", NORMAL: "Normal", HIGH: "Above", unknown: "No range" };
 
 /* Largest-remainder percentages that always sum to exactly 100. */
 function pct100(counts) {
@@ -354,9 +354,15 @@ function renderQuickSummary(data) {
   const total = results.length;
 
   renderDonut(results);
-  const pct = total ? Math.round((within.length / total) * 100) : 0;
-  $("glance-text").innerHTML =
-    `<strong>${within.length} of ${total}</strong> results in range (${pct}%)`;
+  // Denominator is judged results only: rows without a printed range are
+  // stored and shown, but they are neither in nor out of range.
+  const judged = below.length + above.length + within.length;
+  const unjudged = total - judged;
+  const pct = judged ? Math.round((within.length / judged) * 100) : 0;
+  $("glance-text").innerHTML = judged
+    ? `<strong>${within.length} of ${judged}</strong> judged results in range (${pct}%)` +
+      (unjudged ? ` · ${unjudged} without a printed range` : "")
+    : `<strong>${total}</strong> result${total === 1 ? "" : "s"} stored — none with a printed range to judge against`;
 
   const notable = $("notable-list");
   notable.innerHTML = "";
@@ -522,7 +528,7 @@ async function handleUpload(event) {
     }
     const uploaded = await upRes.json();
 
-    const srcLabel = { image: "Source: photo/scan (OCR).", scanned_pdf: "Source: scanned PDF (OCR).", pdf: null }[uploaded.source_type];
+    const srcLabel = { image: "Source: photo/scan (OCR).", scanned_pdf: "Source: scanned PDF (OCR).", mixed_pdf: "Source: PDF with scanned table (OCR).", pdf: null }[uploaded.source_type];
     const noteText = [srcLabel, uploaded.note].filter(Boolean).join(" ");
     if (noteText) {
       note.textContent = noteText;
@@ -552,16 +558,65 @@ async function handleUpload(event) {
 async function handleExplain() {
   const panel = $("ai-panel");
   const text = $("ai-text");
-  if (lastAiExplanation) {
-    text.textContent = lastAiExplanation;
-  } else {
-    text.textContent =
-      "AI explanation unavailable. Set the GROQ_API_KEY environment variable " +
-      "(free tier) or run Ollama locally (ollama pull llama3.1, then ollama serve), " +
-      "then upload again. The rule-based summary above still applies.";
-  }
   panel.classList.remove("hidden");
   panel.scrollIntoView({ behavior: "smooth" });
+  if (lastAiExplanation) {
+    text.textContent = lastAiExplanation;
+    return;
+  }
+  if (lastReportId === null) {
+    text.textContent =
+      "No report selected yet — upload or open a report first. " +
+      "The summary above still applies.";
+    return;
+  }
+  // Generate on demand (the analyze-time attempt often fails rate-limited
+  // right after extraction); the server retries and saves the result.
+  text.textContent = "Generating your explanation… this can take a minute.";
+  try {
+    const res = await api(`/api/reports/${lastReportId}/explain`, {
+      method: "POST",
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    if (data.ai_explanation) {
+      lastAiExplanation = data.ai_explanation;
+      text.textContent = data.ai_explanation;
+    } else if (data.reason === "rate_limited") {
+      text.textContent =
+        "The AI service is busy right now (free-tier limit). " +
+        "Wait a minute and tap Explain with AI again — " +
+        "the summary above still applies.";
+    } else {
+      text.textContent =
+        "Couldn't generate an AI explanation just now. " +
+        "Tap Explain with AI to try again — the summary above still applies.";
+    }
+  } catch (err) {
+    text.textContent =
+      "Couldn't reach the explanation service. " +
+      "Check your connection and tap Explain with AI to try again.";
+  }
+}
+
+async function handleReextract() {
+  if (lastReportId === null) return;
+  const btn = $("reextract-btn");
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Re-running…";
+  try {
+    const res = await api(`/api/reports/${lastReportId}/analyze`, {
+      method: "POST",
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    renderResults(await res.json());
+  } catch (err) {
+    alert(`Re-extraction failed: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = original;
+  }
 }
 
 async function loadReport(id) {
@@ -573,7 +628,7 @@ async function loadReport(id) {
     report_date: detail.report_date,
     results: detail.results,
     summary: detail.summary || `Saved analysis of ${detail.filename}: ${detail.results.length} biomarker(s).`,
-    ai_explanation: null,
+    ai_explanation: detail.ai_explanation || null,
     extraction_source: detail.extraction_source || "rules",
   });
 }
@@ -1473,6 +1528,7 @@ $("prev-report-btn").addEventListener("click", () => stepReport(1));
 $("next-report-btn").addEventListener("click", () => stepReport(-1));
 $("profile-logout-btn").addEventListener("click", logout);
 $("explain-btn").addEventListener("click", handleExplain);
+$("reextract-btn").addEventListener("click", handleReextract);
 $("trend-form").addEventListener("submit", (e) => { e.preventDefault(); loadTrend(); });
 $("trend-select").addEventListener("change", loadTrend);
 $("compare-form").addEventListener("submit", runCompare);
