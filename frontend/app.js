@@ -409,6 +409,30 @@ function renderResults(data) {
       ? ` <span class="src-badge" title="Values transcribed by AI from the report's printed text; statuses computed deterministically.${failNote}">AI-extracted${failed ? "*" : ""}</span>`
       : ` <span class="src-badge" title="Values matched by the rule-based parser.${failNote}">rule-parsed</span>`;
   $("report-title").innerHTML = `Report #${data.report_id}${srcBadge}`;
+  // Visible extraction outcome: never make the user guess why rows are
+  // missing. Shows the provider failure reason when AI fell back.
+  const noteEl = $("extraction-note");
+  const reasons = [...new Set(detail.fail_reasons || [])].join(" · ");
+  let noteText = "";
+  if (data.extraction_source !== "ai") {
+    noteText =
+      "AI extraction couldn't run for this report, so results come from " +
+      "the rule-based parser and may be incomplete." +
+      (reasons ? ` Reason: ${reasons}` : "") +
+      " Tap Re-run extraction to retry.";
+  } else if (failed) {
+    noteText =
+      `${failed}/${detail.chunks || "?"} section(s) fell back to rule parsing` +
+      (reasons ? ` (${reasons})` : "") +
+      ". Tap Re-run extraction to retry those sections.";
+  }
+  if (detail.supplemented_rows) {
+    noteText +=
+      (noteText ? " " : "") +
+      `${detail.supplemented_rows} result(s) recovered by the rule parser.`;
+  }
+  noteEl.textContent = noteText;
+  noteEl.classList.toggle("hidden", !noteText);
   lastReportId = data.report_id;
   lastAiExplanation = data.ai_explanation;
   $("ai-panel").classList.add("hidden");

@@ -274,6 +274,20 @@ def _is_rate_limit(reason: str | None) -> bool:
     return bool(reason) and "429" in reason
 
 
+def _retry_after_hint() -> float | None:
+    """Seconds the provider asked us to wait, from its 429 message.
+
+    Groq's body says e.g. "Please try again in 12.34s" or "in 1m2.3s".
+    Honoring the hint beats fixed backoff: too short wastes quota on
+    doomed retries, too long stalls the upload.
+    """
+    err = getattr(llm_client, "last_error", None) or ""
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)s", err)
+    if not m:
+        return None
+    return int(m.group(1) or 0) * 60 + float(m.group(2))
+
+
 def _complete_with_retry(
     prompt: str, retry: bool, model_order: list[str] | None = None
 ) -> tuple[str | None, str | None]:
@@ -298,6 +312,9 @@ def _complete_with_retry(
         wait = delays[attempt]
         attempt += 1
         if wait:
+            hint = _retry_after_hint()
+            if hint is not None:
+                wait = min(max(wait, hint + 2), 150)
             logger.warning(
                 "AI extraction: chunk attempt %d failed; retrying in %ds",
                 attempt - 1,

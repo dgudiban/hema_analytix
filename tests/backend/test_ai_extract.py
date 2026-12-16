@@ -636,3 +636,24 @@ def test_non_hdl_never_merges_into_hdl():
         "biomarker_id"
     ] == "BM031"
     assert parse_service.match_biomarker("HDL", real)["biomarker_id"] == "BM029"
+
+
+
+def test_retry_after_hint_parsing(monkeypatch):
+    monkeypatch.setattr(
+        ai_extract_service.llm_client,
+        "last_error",
+        "groq:http_429:Rate limit reached on tokens per minute (TPM). "
+        "Please try again in 12.34s.",
+    )
+    assert ai_extract_service._retry_after_hint() == pytest.approx(12.34)
+    monkeypatch.setattr(
+        ai_extract_service.llm_client,
+        "last_error",
+        "groq:http_429:Please try again in 1m2.3s.",
+    )
+    assert ai_extract_service._retry_after_hint() == pytest.approx(62.3)
+    monkeypatch.setattr(
+        ai_extract_service.llm_client, "last_error", "groq:timeout"
+    )
+    assert ai_extract_service._retry_after_hint() is None

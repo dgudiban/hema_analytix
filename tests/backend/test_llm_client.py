@@ -150,3 +150,30 @@ def test_groq_models_env_override(monkeypatch):
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
     ]
+
+
+
+def test_complete_falls_back_to_cerebras_when_groq_limited(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.setenv("CEREBRAS_API_KEY", "test-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    resp = Mock()
+    resp.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+    with patch.object(
+        llm_client.requests,
+        "post",
+        side_effect=[_http_error(429), _http_error(429), resp],
+    ) as post:
+        text, model = llm_client.complete("hi", "sys")
+    assert text == "ok"
+    assert model == "gpt-oss-120b"
+    assert "cerebras.ai" in post.call_args.args[0]
+    assert llm_client.last_error is None
+
+
+def test_cerebras_no_key_skips_backend(monkeypatch):
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    with patch.object(llm_client.requests, "post") as post:
+        text, err = llm_client._cerebras_one("hi", "sys", "gpt-oss-120b")
+    assert (text, err) == (None, "no_key")
+    post.assert_not_called()
