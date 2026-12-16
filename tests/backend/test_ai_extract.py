@@ -623,3 +623,16 @@ def test_rule_supplement_fills_ai_missed_row():
     assert by_id["BM001"]["value"] == 14.5  # AI row wins
     assert by_id["BM010"]["value"] == 9.5  # supplemented by rule parser
     assert ai_extract_service.last_run["supplemented_rows"] == 1
+
+
+def test_non_hdl_never_merges_into_hdl():
+    from app.utils.spec import get_biomarkers
+
+    real = get_biomarkers()
+    # Printed form on Main Line Health reports; spec alias is
+    # "Non-HDL Cholesterol", so this must drop rather than corrupt HDL.
+    assert parse_service.match_biomarker("Non-HDL, Calculated", real) is None
+    assert parse_service.match_biomarker("Non-HDL Cholesterol", real)[
+        "biomarker_id"
+    ] == "BM031"
+    assert parse_service.match_biomarker("HDL", real)["biomarker_id"] == "BM029"

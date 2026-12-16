@@ -359,6 +359,9 @@ def match_biomarker(name: str, spec: list[dict]) -> dict | None:
     _SUBTYPE_QUALIFIERS = {
         "ionized", "ionised", "corrected", "free", "rbc", "serum", "urine",
         "hs", "ultra", "a1c", "direct", "indirect", "ratio",
+        # "Non-HDL" is a different analyte from HDL — never merge it into
+        # HDL (the Non-HDL canonical name carries "non", so it still matches).
+        "non",
         # "Estimated Ave/ Average Glucose" (eAG, derived from HbA1c) is a
         # different analyte from blood glucose — never merge it into Glucose.
         "estimated", "ave", "average", "eag",
