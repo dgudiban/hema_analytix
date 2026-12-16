@@ -177,3 +177,27 @@ def test_cerebras_no_key_skips_backend(monkeypatch):
         text, err = llm_client._cerebras_one("hi", "sys", "gpt-oss-120b")
     assert (text, err) == (None, "no_key")
     post.assert_not_called()
+
+
+
+def test_complete_falls_back_to_openrouter(monkeypatch):
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("CEREBRAS_API_KEY", raising=False)
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+    resp = Mock()
+    resp.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+    with patch.object(llm_client.requests, "post", return_value=resp) as post:
+        text, model = llm_client.complete("hi", "sys")
+    assert text == "ok"
+    assert model == "deepseek/deepseek-chat-v3-0324:free"
+    assert "openrouter.ai" in post.call_args.args[0]
+
+
+def test_openrouter_no_key_skips_backend(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    with patch.object(llm_client.requests, "post") as post:
+        text, err = llm_client._openrouter_one(
+            "hi", "sys", "deepseek/deepseek-chat-v3-0324:free"
+        )
+    assert (text, err) == (None, "no_key")
+    post.assert_not_called()

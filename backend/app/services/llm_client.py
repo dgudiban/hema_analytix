@@ -1,7 +1,8 @@
 """Shared LLM client. Best-effort, fails gracefully to None.
 
 Priority: Groq (GROQ_API_KEY env var, free tier) -> Cerebras
-(CEREBRAS_API_KEY env var, free tier, OpenAI-compatible) -> Google Gemini
+(CEREBRAS_API_KEY env var, free tier, OpenAI-compatible) -> OpenRouter
+(OPENROUTER_API_KEY env var, free models) -> Google Gemini
 (GEMINI_API_KEY env var, free tier) -> local Ollama
 (http://localhost:11434, free/offline) -> None. Nothing here is required
 for the app to work; callers must handle None. Multiple free providers
@@ -20,6 +21,7 @@ import requests
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 CEREBRAS_URL = "https://api.cerebras.ai/v1/chat/completions"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 GEMINI_MODEL = "gemini-3.6-flash"
 OLLAMA_URL = "http://localhost:11434/api/generate"
 OLLAMA_MODEL = "llama3.1"
@@ -143,6 +145,52 @@ def _cerebras_one(
     return (content or None), (None if content else "empty")
 
 
+def _openrouter_models() -> list[str]:
+    raw = os.environ.get("OPENROUTER_MODELS", "")
+    models = [m.strip() for m in raw.split(",") if m.strip()]
+    return models or [
+        "deepseek/deepseek-chat-v3-0324:free",
+        "meta-llama/llama-3.3-70b-instruct:free",
+    ]
+
+
+def _openrouter_one(
+    prompt: str, system: str, model: str, max_tokens: int = 1024
+) -> tuple[str | None, str | None]:
+    """Single-model OpenRouter call (OpenAI-compatible). (text, error_tag)."""
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not api_key:
+        return None, "no_key"
+    body: dict = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.3,
+        "max_tokens": max_tokens,
+    }
+    try:
+        resp = requests.post(
+            OPENROUTER_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            json=body,
+            timeout=90,
+        )
+        resp.raise_for_status()
+    except requests.Timeout:
+        return None, "timeout"
+    except requests.HTTPError as exc:
+        return None, _http_error_tag(exc)
+    except requests.RequestException:
+        return None, "request_error"
+    try:
+        content = resp.json()["choices"][0]["message"]["content"]
+    except Exception:
+        return None, "bad_response"
+    return (content or None), (None if content else "empty")
+
+
 def _gemini_complete(prompt: str, system: str) -> tuple[str | None, str | None]:
     """Return (text, error_tag); error_tag is None on success."""
     api_key = os.environ.get("GEMINI_API_KEY")
@@ -242,6 +290,15 @@ def complete(
             failures.append(f"cerebras:{err}")
         else:
             break  # no key configured; don't try more Cerebras models
+
+    for model in _openrouter_models():
+        text, err = _openrouter_one(prompt, system, model, max_tokens=max_tokens)
+        if text:
+            return text, model
+        if err != "no_key":
+            failures.append(f"openrouter:{err}")
+        else:
+            break  # no key configured; don't try more OpenRouter models
 
     text, err = _gemini_complete(prompt, system)
     if text:
