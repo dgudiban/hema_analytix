@@ -35,16 +35,62 @@ def tesseract_available() -> bool:
     return shutil.which("tesseract") is not None
 
 
+def _merge_ocr_passes(passes: list[str]) -> str:
+    """Merge OCR passes line-wise, keeping first occurrence of each line.
+
+    Different page-segmentation modes drop different table columns on
+    fax scans (PSM 3 loses whole value columns; PSM 6 keeps them but
+    loses some rows PSM 3 catches; a 2x upscale recovers faint rows).
+    Union of unique lines preserves every row any pass read, in the
+    primary pass's order, without tripling the text sent to extraction.
+    """
+    seen: set[str] = set()
+    merged: list[str] = []
+    for text in passes:
+        for line in text.splitlines():
+            key = " ".join(line.split()).lower()
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            merged.append(line)
+    return "\n".join(merged)
+
+
 def ocr_pil_image(image) -> str | None:
-    """OCR a PIL image. Returns the text, or None when OCR is unavailable."""
+    """OCR a PIL image with complementary segmentation passes.
+
+    Returns the merged text, or None when OCR is unavailable. PSM 6
+    (uniform block) is primary because it preserves table rows; PSM 3
+    (auto) and a 2x-upscaled PSM 6 pass recover rows the primary drops.
+    """
     if not tesseract_available():
         return None
     import pytesseract
+    from PIL import Image
 
+    gray = image.convert("L")
+    passes: list[str] = []
     try:
-        return pytesseract.image_to_string(image.convert("L")) or ""
+        passes.append(
+            pytesseract.image_to_string(gray, config="--psm 6") or ""
+        )
     except Exception:
         return None
+    for variant, config in (
+        (gray, "--psm 3"),
+        (
+            gray.resize((gray.width * 2, gray.height * 2), Image.LANCZOS),
+            "--psm 6",
+        ),
+    ):
+        try:
+            passes.append(
+                pytesseract.image_to_string(variant, config=config) or ""
+            )
+        except Exception:
+            continue
+    return _merge_ocr_passes(passes)
 
 
 def extract_text_ocr(page) -> str | None:

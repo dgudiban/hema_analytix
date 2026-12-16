@@ -210,3 +210,17 @@ def test_ingest_digital_pdf_with_results_skips_ocr(monkeypatch, tmp_path):
     out = pdf_service.ingest(pdf_path)
     assert out["ocr_used"] is False
     assert out["source_type"] == "pdf"
+
+
+
+def test_merge_ocr_passes_unions_unique_lines():
+    # PSM 6 keeps table rows; PSM 3 catches rows PSM 6 dropped. The union
+    # must keep both, dedupe repeats, and preserve primary-pass order.
+    primary = "Sodium 138 136-145 mEQ/L\nPotassium 4.0 3.5-5.1 mEQ/L"
+    secondary = "Potassium 4.0 3.5-5.1 mEQ/L\nTriglycerides 66 <150 mg/dL"
+    merged = pdf_service._merge_ocr_passes([primary, secondary])
+    assert merged.splitlines() == [
+        "Sodium 138 136-145 mEQ/L",
+        "Potassium 4.0 3.5-5.1 mEQ/L",
+        "Triglycerides 66 <150 mg/dL",
+    ]
