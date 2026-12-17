@@ -170,7 +170,7 @@ const GROUPS = [
 ];
 
 const BAR_COLORS = { low: "#f5b301", normal: "#22c55e", high: "#d01a35" };
-const STATUS_LABEL = { LOW: "Below", NORMAL: "Normal", HIGH: "Above", unknown: "No range" };
+const STATUS_LABEL = { LOW: "Below", NORMAL: "Normal", HIGH: "Above", unknown: "No range", UNKNOWN: "No range", Unknown: "No range" };
 
 /* Largest-remainder percentages that always sum to exactly 100. */
 function pct100(counts) {
@@ -801,7 +801,8 @@ function drawCompare(data) {
           ? `Still ${r.b_status.toLowerCase()}`
           : `Changed from ${r.a_status.toLowerCase()} to ${r.b_status.toLowerCase()}`;
       }
-      return "Still in range";
+      if (r.a_status === "NORMAL" && r.b_status === "NORMAL") return "Still in range";
+      return "No range on one report";
     }
     return "";
   };

@@ -33,6 +33,7 @@ from app.services import (
 )
 from app.utils.dates import parse_report_date
 from app.utils.spec import get_biomarkers
+from app.utils.units import convert_value, normalize_unit
 
 router = APIRouter()
 
@@ -254,10 +255,27 @@ def compare_reports(
         ra_r, rb_r = am.get(bid), bm.get(bid)
         std = (ra_r or rb_r).standard_name
         unit = (rb_r or ra_r).unit
-        if ra_r is not None and rb_r is not None:
-            if rb_r.value > ra_r.value:
+        # Labs report cell counts in different units (lakhs/cumm vs K/uL,
+        # raw cumm vs K/uL). Convert the first report's value and range
+        # into the second report's unit so deltas are real, not unit noise.
+        a_value = ra_r.value if ra_r else None
+        a_ref_low = ra_r.ref_low if ra_r else None
+        a_ref_high = ra_r.ref_high if ra_r else None
+        if (
+            ra_r is not None
+            and rb_r is not None
+            and normalize_unit(ra_r.unit) != normalize_unit(rb_r.unit)
+        ):
+            converted = convert_value(a_value, ra_r.unit, rb_r.unit)
+            if converted is not None:
+                a_value = converted
+                a_ref_low = convert_value(a_ref_low, ra_r.unit, rb_r.unit)
+                a_ref_high = convert_value(a_ref_high, ra_r.unit, rb_r.unit)
+        b_value = rb_r.value if rb_r else None
+        if a_value is not None and b_value is not None:
+            if b_value > a_value:
                 change = "up"
-            elif rb_r.value < ra_r.value:
+            elif b_value < a_value:
                 change = "down"
             else:
                 change = "same"
@@ -270,14 +288,14 @@ def compare_reports(
                 "biomarker_id": bid,
                 "standard_name": std,
                 "unit": unit,
-                "a_value": ra_r.value if ra_r else None,
-                "b_value": rb_r.value if rb_r else None,
+                "a_value": a_value,
+                "b_value": b_value,
                 "a_status": ra_r.status if ra_r else None,
                 "b_status": rb_r.status if rb_r else None,
                 # Per-side printed ranges, for the timeline's healthy band
                 # (second report's range wins, first's is the fallback).
-                "a_ref_low": ra_r.ref_low if ra_r else None,
-                "a_ref_high": ra_r.ref_high if ra_r else None,
+                "a_ref_low": a_ref_low,
+                "a_ref_high": a_ref_high,
                 "b_ref_low": rb_r.ref_low if rb_r else None,
                 "b_ref_high": rb_r.ref_high if rb_r else None,
                 "change": change,
